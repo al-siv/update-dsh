@@ -153,7 +153,8 @@ class NpmTests(unittest.TestCase):
 
     def test_real_npm_configuration_scope_and_launcher_creation(self):
         """Real npm ignores the project registry and creates a runnable launcher."""
-        self.run_script("--install", "--check")
+        # 2 reports an available first installation.
+        self.run_script("--install", "--check", expected=2)
         self.assertFalse(self.prefix.exists())
         self.run_script("--install")
         self.assertEqual(json.loads(self.manifest.read_text())["version"], "1.2.0")

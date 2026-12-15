@@ -10,7 +10,11 @@ Usage: ./update.sh [--channel latest|next] [--install] [--check]
        ./next.sh [--install] [--check]   (the same as --channel next)
   --channel  latest (default) installs its version even if it is older than
              the installed one; next installs its version only if it is newer.
+             A second --channel with a different value is rejected.
   --check    Show installed and available versions without installing.
+             Exits 0 when nothing would be installed and 2 when an update is
+             available. Failures print an Error: line to stderr and keep the
+             failing tool's status, which can also be 2.
   --install  Allow a first global installation if the package is missing.
   -h, --help Show help.
 
@@ -100,13 +104,19 @@ read_cli_version() {
 }
 
 channel=latest
+channel_given=false
 check_only=false
 allow_install=false
 while (($#)); do
   case "$1" in
     --channel)
       [[ "${2:-}" =~ ^(latest|next)$ ]] || { usage >&2; fail '--channel takes latest or next.'; }
+      if "$channel_given" && [[ "$channel" != "$2" ]]; then
+        usage >&2
+        fail "--channel is already set to $channel; it cannot be changed to $2."
+      fi
       channel=$2
+      channel_given=true
       shift
       ;;
     --check) check_only=true ;;
@@ -129,6 +139,97 @@ if ! "$allow_install" && [[ ! -f "$manifest" ]]; then
   fail "Global installation of $package was not found in $package_root. Run this script with --install to install the CLI."
 fi
 
+# The update lock is a directory holding an owner record. An updater that is
+# killed outright cannot release it, so a later run checks the recorded owner
+# before removing a lock it did not create. Print why the lock must stay and
+# succeed; return 1 when it may be removed.
+stale_lock_refusal() {
+  local dir=$1 owner state status
+  if [[ ! -d "$dir" ]]; then
+    if [[ -e "$dir" ]]; then
+      printf 'a file exists at the lock path; remove it, then retry\n'
+    else
+      printf 'the lock could not be created; check the permissions of %s\n' "$(dirname -- "$dir")"
+    fi
+    return 0
+  fi
+  owner=$(cat "$dir/owner" 2>/dev/null) || owner=
+  if [[ ! "$owner" =~ ^[0-9]+$ ]]; then
+    printf 'the lock has no owner record, so its holder cannot be checked; confirm that no dsh update or npm install is running for this prefix, then remove the directory\n'
+    return 0
+  fi
+  if ! command -v ps >/dev/null 2>&1; then
+    printf 'ps is unavailable, so the lock owner (PID %s) cannot be checked; confirm that no dsh update or npm install is running for this prefix, then remove the directory\n' "$owner"
+    return 0
+  fi
+  # A zombie has terminated and no longer holds anything.
+  state=$(ps -p "$owner" -o stat= 2>/dev/null) || state=
+  if [[ -n "$state" && ! "$state" =~ ^[[:space:]]*Z ]]; then
+    printf 'the process recorded as its owner (PID %s) is still running; retry when it finishes\n' "$owner"
+    return 0
+  fi
+  # A killed updater's npm child survives it and still writes to this prefix.
+  if ! command -v pgrep >/dev/null 2>&1; then
+    printf 'pgrep is unavailable, so a running %s installation cannot be ruled out; confirm that no dsh update or npm install is running for this prefix, then remove the directory\n' "$package"
+    return 0
+  fi
+  status=0
+  pgrep -f "npm.* (install|i|update) .*$package" >/dev/null 2>&1 || status=$?
+  case $status in
+    0)
+      printf 'an npm installation of %s is still running; retry when it finishes\n' "$package"
+      return 0
+      ;;
+    1) ;;
+    *)
+      printf 'pgrep could not check for a running %s installation; confirm that no dsh update or npm install is running for this prefix, then remove the directory\n' "$package"
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Moving the lock aside first keeps a concurrent run from losing a fresh lock
+# to a stale-lock check that was already in progress.
+remove_stale_lock() {
+  local owner moved
+  owner=$(cat "$lock_dir/owner" 2>/dev/null) || return 1
+  moved="$lock_dir.stale.$$"
+  rm -rf -- "$moved"
+  mv -- "$lock_dir" "$moved" 2>/dev/null || return 1
+  if [[ "$(cat "$moved/owner" 2>/dev/null)" != "$owner" ]] || stale_lock_refusal "$moved" >/dev/null; then
+    mv -- "$moved" "$lock_dir" 2>/dev/null ||
+      fail "The update lock at $lock_dir was moved to $moved and could not be restored. Move it back, then retry."
+    return 1
+  fi
+  rm -rf -- "$moved"
+}
+
+acquire_lock() {
+  local reason
+  if ! mkdir -- "$lock_dir" 2>/dev/null; then
+    if reason=$(stale_lock_refusal "$lock_dir"); then
+      fail "Could not acquire the update lock at $lock_dir: $reason."
+    fi
+    remove_stale_lock
+    if ! mkdir -- "$lock_dir" 2>/dev/null; then
+      reason=$(stale_lock_refusal "$lock_dir") || reason='it is still held; retry'
+      fail "Could not acquire the update lock at $lock_dir: $reason."
+    fi
+  fi
+  printf '%s\n' "$$" > "$lock_dir/owner" || {
+    rm -f -- "$lock_dir/owner"
+    rmdir -- "$lock_dir" 2>/dev/null
+    fail "Could not record the lock owner in $lock_dir/owner. Check its permissions."
+  }
+}
+
+release_lock() {
+  [[ "$(cat "$lock_dir/owner" 2>/dev/null)" == "$$" ]] || return 0
+  rm -f -- "$lock_dir/owner"
+  rmdir -- "$lock_dir" 2>/dev/null || true
+}
+
 # Serialize updates before reading versions, including registry lookup and final
 # verification. A read-only check does not require write access to this directory.
 if ! "$check_only"; then
@@ -136,9 +237,8 @@ if ! "$check_only"; then
     mkdir -p -- "$package_root" || fail "Could not create the global npm root at $package_root. Check its permissions."
   fi
   lock_dir="$package_root/.dsh-update.lock"
-  mkdir -- "$lock_dir" ||
-    fail "Could not acquire update lock at $lock_dir. Another dsh update may be running; retry when it finishes."
-  trap 'rmdir -- "$lock_dir"' EXIT
+  acquire_lock
+  trap 'release_lock' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -189,7 +289,8 @@ fi
 
 if "$check_only"; then
   printf 'Run the script without --check to install.\n'
-  exit 0
+  # A distinct status separates an available installation from an up-to-date CLI.
+  exit 2
 fi
 
 printf 'Installing %s in %s...\n' "$available" "$prefix"

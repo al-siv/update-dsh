@@ -12,8 +12,9 @@ English guide rather than maintaining localized copies.
 
 `update.sh` updates a global npm installation of `@deepseek-ai/dsh` from an npm
 channel: `latest` by default, or `next` with `--channel next`, which `next.sh` passes.
-`--install` also permits a first installation when the package is absent. It uses
-npm from `PATH` and the Unix global layout (`bin/dsh` under the prefix).
+A second `--channel` with a different value is rejected. `--install` also permits a
+first installation when the package is absent. It uses npm from `PATH` and the Unix
+global layout (`bin/dsh` under the prefix).
 
 1. Require Node.js and npm. Without `--install`, require an installed package.
    Install/update runs acquire an exclusive directory lock in the global npm root
@@ -22,6 +23,8 @@ npm from `PATH` and the Unix global layout (`bin/dsh` under the prefix).
    `--install` may create the global npm root before acquiring the lock. Recheck
    the manifest under the lock so simultaneous first installations share it.
    `--check` does not acquire a lock or require write access to the installation.
+   A run that finds an existing lock removes it only when its recorded owner is
+   gone and no npm installation of the package is running.
 2. For an existing package, require an active `dsh` and compare its real path to
    npm's launcher; reject a mismatch before lookup or installation. For a first
    installation, refuse to shadow a different `dsh` already in `PATH`.
@@ -45,7 +48,10 @@ npm from `PATH` and the Unix global layout (`bin/dsh` under the prefix).
    the script does not edit shell configuration. Any npm or verification failure
    means failure, even if files have already changed. Script validation errors
    return 1; npm failures retain npm's status and installation failures add a
-   short stderr summary after npm's own output. Successful checks return 0.
+   short stderr summary after npm's own output. A check returns 0 when nothing
+   would be installed and 2 when an installation is available; a preserved npm
+   or CLI status can coincide with 2, and failures print an `Error:` line to
+   stderr.
    A failing `dsh --version` keeps its exit status and emits a stderr message;
    captured stdout from that failed command is also forwarded to stderr.
 
@@ -56,11 +62,23 @@ Installation is not atomic and the script does not roll back npm changes. A retr
 rechecks the on-disk installation; broken installations may need repair through npm.
 Running dsh sessions must be restarted.
 
-The lock is the empty `.dsh-update.lock` directory under `npm root --global`.
-It is released on normal exit, errors, and handled HUP/INT/TERM signals. After an
-uncatchable termination, it may remain: confirm that no updater or npm install is
-still running for this prefix before removing the empty directory reported in the
-error. The lock coordinates these scripts; direct npm commands do not use it.
+The lock is the `.dsh-update.lock` directory under `npm root --global`, holding an
+`owner` file with the PID of the run that created it. It is released on normal exit,
+errors, and handled HUP/INT/TERM signals, and only by the run recorded as its owner.
+A run that finds an existing lock removes it only when the recorded process no longer
+exists (`ps`, a zombie included) and no npm installation of the package is running
+(`pgrep`); it moves the lock aside first, so a concurrent run cannot lose a fresh
+lock to a check already in progress. Every other state — a live owner, a running
+installation, a missing owner record, unavailable `ps` or `pgrep`, or a path that is
+not a directory — keeps the lock and reports the reason. The installation check
+matches command lines that name an npm install of the package, so a surviving npm
+child is recognized while a process started by it without such a command line is
+not. After an uncatchable
+termination, a lock without an owner record — left by an older version of this
+script, or by a run interrupted before recording it — still requires confirming
+that no updater or npm install is running for this prefix before removing the
+directory reported in the error. The lock coordinates these scripts; direct npm
+commands do not use it.
 
 The script does not launch profiles or contact a model. Normal npm lifecycle
 scripts can run during installation. It manages the npm CLI; the separate desktop
@@ -110,6 +128,11 @@ establish that real npm has a particular crash or rollback behavior.
 | Concurrent next updates | An older installation is paused while a newer tag is offered; retry and a subsequent older tag cannot reverse the resulting version. |
 | SemVer reference vectors | Numeric/ASCII ordering, prerelease length, release precedence, and ignored build metadata are checked against externally derived data. |
 | SIGTERM during installation | Actual Bash trap delivery permits another update after a subprocess is terminated, without a stale lock blocking it. |
+| Lock left by a killed updater | A lock whose recorded owner is gone is removed without manual action, and neither the lock nor its moved-aside directory remains. |
+| Unreaped killed updater | A recorded owner that is a zombie is treated as gone, so a parent that has not reaped its killed updater does not keep the lock. |
+| Lock without an owner record | A lock that cannot be attributed to a process is kept and reported instead of being removed. |
+| Surviving npm installation | A process whose command line matches an npm installation of the package keeps the lock in place while it runs; the next run recovers the lock once it exits. |
+| Check status | `--check` returns 2 while an installation is available and 0 once the installed version matches, without installing in either case. |
 
 The SemVer oracle is [SemVer 2.0.0, clauses 10 and 11](https://semver.org/spec/v2.0.0.html),
 not a second copy of the production comparator. The mixed-identifier and build
@@ -126,7 +149,7 @@ an INCONCLUSIVE setup error rather than a successful skipped run.
 
 | Probe | Additional observation |
 | --- | --- |
-| Configuration scope and launcher creation | Real npm uses the user registry despite the conflicting project config; preview leaves the prefix absent, and installation produces an independently executable CLI. |
+| Configuration scope and launcher creation | Real npm uses the user registry despite the conflicting project config; preview leaves the prefix absent and reports the available installation by status, and installation produces an independently executable CLI. |
 | Changed next tag | The registry receives a fresh metadata request after changing its tag; the installed newer version remains and the older tarball is not requested. |
 | Engine rejection | Real npm refuses an impossible Node requirement despite inherited force=true, without persisting the package. |
 | Disabled bin links | npm can persist a package with no launcher; a retry distinguishes incomplete installation from a missing PATH entry. |
@@ -195,3 +218,19 @@ registry version, installed manifest, and direct CLI output agreed in both cases
 EIDLETIMEOUT did not recur. This confirms these installation/version-command
 observations for this run; profile startup, desktop/web behavior, model access,
 and other platforms remain unexercised.
+
+## Observed run: 2026-12-15
+
+On macOS 27.2.0 arm64, Node v26.8.2, npm 11.19.1, the controlled fault probes, the
+local real-npm probes, and the process-lifecycle probes completed their observations
+after the lock recovery, channel conflict, and check-status changes. This records
+that execution, not a claim about other machines or future releases.
+
+A `--check` run against this machine's global installation reported 0.3.0-rc.2
+installed with the same version on both `latest` and `next`, and exited 0. `next.sh`
+ran under bash, sh, and zsh; a conflicting second `--channel` was rejected with
+exit 1.
+
+The published-package probe was not run in this session. Published-package
+integration therefore remains unverified for this environment and these script
+changes; the local-package suite does not substitute for it.

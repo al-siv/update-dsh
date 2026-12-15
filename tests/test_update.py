@@ -145,6 +145,19 @@ class UpdateTests(unittest.TestCase):
         (self.bin / "dsh").unlink()
         shutil.rmtree(self.prefix / "lib")
 
+    def stale_lock(self, owner):
+        lock = self.prefix / "lib/node_modules/.dsh-update.lock"
+        lock.mkdir()
+        if owner is not None:
+            (lock / "owner").write_text(f"{owner}\n")
+        return lock
+
+    @staticmethod
+    def dead_pid():
+        process = subprocess.Popen([PYTHON, "-c", "pass"])
+        process.wait()
+        return process.pid
+
     def test_comparison_process_failure_is_not_treated_as_a_version_order(self):
         """A failed version-comparison process is distinguishable from 'not newer'."""
         node = self.bin / "node"
@@ -262,6 +275,68 @@ class UpdateTests(unittest.TestCase):
         retry = self.run_update()
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual(self.version(), "1.2.0")
+
+    def test_check_status_separates_an_available_update_from_a_current_cli(self):
+        """--check reports an available installation by status and installs nothing."""
+        available = self.run_update("--check")
+        self.assertEqual(available.returncode, 2, available.stdout + available.stderr)
+        self.assertEqual(self.version(), "1.1.0")
+        self.assertEqual(self.calls("install"), [])
+        self.manifest.write_text(json.dumps({"version": "1.2.0"}))
+        current = self.run_update("--check")
+        self.assertEqual(current.returncode, 0, current.stdout + current.stderr)
+        self.assertEqual(self.calls("install"), [])
+
+    def test_lock_left_by_a_killed_updater_is_removed_without_manual_action(self):
+        """A lock whose recorded owner is gone no longer blocks the next update."""
+        lock = self.stale_lock(self.dead_pid())
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.version(), "1.2.0")
+        self.assertEqual(len(self.calls("install")), 1)
+        self.assertEqual(sorted(path.name for path in lock.parent.glob(".dsh-update.lock*")), [])
+
+    def test_unreaped_killed_updater_does_not_block_recovery(self):
+        """A zombie owner holds nothing, so a parent that has not reaped it does not block."""
+        killed = subprocess.Popen([PYTHON, "-c", "pass"])
+        killed.kill()
+        self.addCleanup(killed.wait)
+        self.stale_lock(killed.pid)
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.version(), "1.2.0")
+        self.assertEqual(len(self.calls("install")), 1)
+
+    def test_lock_without_an_owner_record_is_kept(self):
+        """A lock that cannot be attributed to a process is never removed."""
+        lock = self.stale_lock(None)
+        result = self.run_update()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("no owner record", result.stderr)
+        self.assertTrue(lock.is_dir())
+        self.assertEqual(self.version(), "1.1.0")
+        self.assertEqual(self.calls("install"), [])
+
+    def test_surviving_npm_installation_keeps_a_lock_whose_owner_is_gone(self):
+        """A process matching an npm installation of the package keeps the lock."""
+        lock = self.stale_lock(self.dead_pid())
+        survivor = subprocess.Popen(
+            ["npm install --global @deepseek-ai/dsh@1.2.0", "30"],
+            executable=shutil.which("sleep"),
+        )
+        self.addCleanup(survivor.wait)
+        self.addCleanup(survivor.kill)
+        blocked = self.run_update()
+        self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
+        self.assertIn("an npm installation of", blocked.stderr)
+        self.assertTrue(lock.is_dir())
+        self.assertEqual(self.calls("install"), [])
+        survivor.kill()
+        survivor.wait()
+        retry = self.run_update()
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.version(), "1.2.0")
+        self.assertFalse(lock.exists())
 
 
 if __name__ == "__main__":

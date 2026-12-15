@@ -32,10 +32,13 @@ bash update.sh           # update and verify
 Requires **Bash, Node.js, and npm**, with `node` and `npm` in `PATH`. Regular updates
 require a working global npm installation of dsh and `dsh` in `PATH`. The script
 uses the Unix npm directory layout (macOS and Linux); native Windows installations
-are outside its scope.
+are outside its scope. Recovering a lock left behind by a killed updater also uses
+`ps` and `pgrep`; without them such a lock must be removed by hand.
 
 If the installed version already matches `latest`, the script verifies the CLI
-and skips reinstallation. `--check` does not install anything.
+and skips reinstallation. `--check` does not install anything: it exits 0 when
+nothing would be installed and 2 when an update is available. Failures print an
+`Error:` line to stderr and keep npm's or the CLI's status, which can also be 2.
 
 ### First installation
 
@@ -104,7 +107,7 @@ script is for global npm installs. For source checkouts, follow the
 | dsh in `PATH` differs from the current npm installation | Run `command -v dsh`, `command -v npm`, and `npm prefix --global`. Activate the Node environment that owns your dsh installation. |
 | npm reports `EBADENGINE` | Check `npm view --global @deepseek-ai/dsh@latest engines` (`@next` for `next.sh`) and use a compatible Node.js version. The script enforces engine requirements. |
 | npm cannot reach the registry | Check your network and `npm config get registry`. The script respects your user-level npm registry and authentication. |
-| The update lock cannot be acquired | Wait for the other updater to finish and retry. If it was forcibly terminated, confirm no updater or npm install is still running for that prefix, then remove the empty lock directory shown in the error. |
+| The update lock cannot be acquired | Wait for the other updater to finish and retry. A lock left by a killed updater is removed automatically once its recorded owner is gone and no npm install of the package is running. If the lock has no owner record, or `ps`/`pgrep` are unavailable, confirm that no updater or npm install is still running for that prefix, then remove the lock directory shown in the error. |
 | An update fails | Read the npm or CLI error. npm may already have changed files; there is no automatic rollback. Repair a broken installation through npm before retrying. |
 
 ## How it works
@@ -115,8 +118,10 @@ returns a nonzero exit code if installation or CLI verification fails.
 CLI verification failures include a stderr message and preserve the CLI's exit
 code; any captured stdout diagnostic is forwarded to stderr.
 Update runs use an exclusive lock to prevent overlapping installations; `--check`
-does not require write access to the global installation. Invalid versions and
-comparison errors are reported as failures.
+does not require write access to the global installation. The lock records the
+process that holds it, so a later run can remove a lock whose holder was killed
+outright, but only while no npm install of the package is still running.
+Invalid versions and comparison errors are reported as failures.
 
 [MIT license](LICENSE) · [Implementation and tests](docs/development.md) ·
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) ·
